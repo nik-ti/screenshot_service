@@ -38,7 +38,11 @@ if [ "$before" != "$after" ]; then
   fi
 fi
 echo "Restarting..."
-docker-compose up -d --build
+# Build first, so a failed build leaves the old container running. The old docker-compose (1.29) cannot
+# replace a container on this Docker version, so the old one is removed before starting the new one.
+docker-compose build
+docker rm -f screenshot-service_screenshot-service_1 >/dev/null 2>&1 || true
+docker-compose up -d
 sleep 8
 docker ps --filter name=screenshot-service --format "{{.Names}}: {{.Status}}"
 docker logs --tail 8 screenshot-service_screenshot-service_1 2>&1
