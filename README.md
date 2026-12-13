@@ -80,3 +80,7 @@ npx playwright install chromium
 npm run build
 npm start
 ```
+
+## Deploy
+
+Code is edited on the Mac only; the server copy at hetzner-main just runs it. After committing and pushing to `main`, run `./deploy.sh` from this folder: it pulls on the server, restarts, and shows status and recent logs. It refuses to run if the Mac copy is not pushed or if someone edited files on the server. Secrets stay in the server's `.env`, which is not in git.
