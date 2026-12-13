@@ -7,78 +7,114 @@ export interface ScreenshotOptions {
     fullPage?: boolean;
 }
 
+/**
+ * Detect if a URL is a Twitter/X tweet link and extract the tweet ID.
+ * Returns the tweet ID if found, or null otherwise.
+ */
+function extractTweetId(url: string): string | null {
+    // Match patterns like:
+    //   https://x.com/user/status/123456789
+    //   https://twitter.com/user/status/123456789
+    const match = url.match(/(?:x\.com|twitter\.com)\/[^/]+\/status\/(\d+)/);
+    return match ? match[1] : null;
+}
+
 export async function takeScreenshot(options: ScreenshotOptions): Promise<Buffer> {
     const browserManager = BrowserManager.getInstance();
     const context = await browserManager.getContext();
     const page = await context.newPage();
+
+    const tweetId = extractTweetId(options.url);
+    const isTwitterEmbed = !!tweetId;
+
+    // Build the actual URL to navigate to
+    const navigateUrl = isTwitterEmbed
+        ? `https://platform.twitter.com/embed/Tweet.html?id=${tweetId}`
+        : options.url;
+
+    console.log(`Navigating to: ${navigateUrl}${isTwitterEmbed ? ` (tweet embed for ${options.url})` : ''}`);
 
     // Resource blocking to speed up loading and reduce tracking noise
     await page.route('**/*', (route) => {
         const type = route.request().resourceType();
         const url = route.request().url();
 
+        // Don't block twitter resources when loading a twitter embed
+        const blockRegex = isTwitterEmbed
+            ? /google-analytics|doubleclick|googletagmanager|facebook|linkedin/
+            : /google-analytics|doubleclick|googletagmanager|facebook|twitter|linkedin/;
+
         // Bloatware / ads / unnecessary types
         if (
             ['media', 'websocket', 'manifest', 'other'].includes(type) ||
-            /google-analytics|doubleclick|googletagmanager|facebook|twitter|linkedin/.test(url)
+            blockRegex.test(url)
         ) {
             return route.abort();
         }
-
-        // Risky: blocking 'image' can break screenshots, but blocking 'font' is usually safeish if local fonts exist.
-        // For accurate screenshots, we keep fonts and images.
 
         route.continue();
     });
 
     try {
-        // 1. Initial navigation - fast fail if site is down, but don't wait for network idle yet
-        await page.goto(options.url, {
+        // 1. Initial navigation
+        await page.goto(navigateUrl, {
             waitUntil: 'domcontentloaded',
-            timeout: 25000 // Slightly less than 30s to have buffering time
+            timeout: 25000
         });
 
-        // 2. Soft wait for network idle - try to get a "perfect" load, but don't crash if it's busy
+        // 2. Soft wait for network idle
         try {
             await page.waitForLoadState('networkidle', { timeout: 4000 });
         } catch (e) {
-            // It's fine if this times out, we proceed anyway
-            console.log(`Network idle timed out for ${options.url}, proceeding...`);
+            console.log(`Network idle timed out for ${navigateUrl}, proceeding...`);
         }
 
-        // 3. Handle lazy loading by scrolling - Just a little bit for hero images/top section
-        await page.evaluate(async () => {
-            await new Promise<void>((resolve) => {
-                let totalHeight = 0;
-                const distance = 200;
-                // Only scroll down a bit (e.g. 2 screens worth) to trigger top-of-page lazy loads
-                const maxScroll = window.innerHeight * 2;
+        if (isTwitterEmbed) {
+            // Wait for the tweet body to fully render inside the embed
+            try {
+                await page.waitForSelector('.EmbeddedTweet-tweet', { timeout: 10000 });
+                console.log(`Tweet embed rendered for tweet ID ${tweetId}`);
+            } catch (e) {
+                console.log(`Timed out waiting for tweet embed to render for tweet ID ${tweetId}`);
+            }
 
-                const timer = setInterval(() => {
-                    const scrollHeight = document.body.scrollHeight;
-                    window.scrollBy(0, distance);
-                    totalHeight += distance;
+            // Extra settle time for images/video thumbnails in the embed
+            await page.waitForTimeout(2000);
+        } else {
+            // 3. Handle lazy loading by scrolling for non-tweet pages
+            await page.evaluate(async () => {
+                await new Promise<void>((resolve) => {
+                    let totalHeight = 0;
+                    const distance = 200;
+                    const maxScroll = window.innerHeight * 2;
 
-                    if (totalHeight >= maxScroll || totalHeight >= scrollHeight) {
-                        clearInterval(timer);
-                        resolve();
-                    }
-                }, 50);
+                    const timer = setInterval(() => {
+                        const scrollHeight = document.body.scrollHeight;
+                        window.scrollBy(0, distance);
+                        totalHeight += distance;
+
+                        if (totalHeight >= maxScroll || totalHeight >= scrollHeight) {
+                            clearInterval(timer);
+                            resolve();
+                        }
+                    }, 50);
+                });
             });
-        });
 
-        // Scroll back to top to ensure sticky headers/layout reset
-        await page.evaluate(() => window.scrollTo(0, 0));
+            // Scroll back to top
+            await page.evaluate(() => window.scrollTo(0, 0));
+        }
 
         // 4. Final stabilization wait
-        // Give the page a moment to settle animations or final render updates
         await page.waitForTimeout(1000);
 
-        // 5. Clean artifacts
-        await cleanPage(page);
+        // 5. Clean artifacts (skip for twitter embeds — they're already clean)
+        if (!isTwitterEmbed) {
+            await cleanPage(page);
+        }
 
         const buffer = await page.screenshot({
-            fullPage: options.fullPage === true, // default false now
+            fullPage: isTwitterEmbed ? true : (options.fullPage === true),
             type: 'png',
             animations: 'disabled'
         });
@@ -86,9 +122,10 @@ export async function takeScreenshot(options: ScreenshotOptions): Promise<Buffer
         return buffer;
 
     } catch (err: any) {
-        console.error(`Error taking screenshot for ${options.url}:`, err.message);
+        console.error(`Error taking screenshot for ${navigateUrl}:`, err.message);
         throw err;
     } finally {
         await context.close();
     }
 }
+
